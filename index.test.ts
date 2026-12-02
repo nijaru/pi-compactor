@@ -187,7 +187,7 @@ describe("compaction safety helpers", () => {
 });
 
 describe("configured compaction models", () => {
-	test.each([{ aborted: false }, { aborted: true }])("configured model preserves auth and cancellation (abort=$aborted)", async ({ aborted }) => {
+	test.each(["none", "auth", "result", "provider"] as const)("configured model preserves auth and cancellation (abort=%s)", async (abort) => {
 		const { handlers } = fixture({ getFlag: () => "custom/summary" });
 		const controller = new AbortController();
 		const streamCalls: Array<{ model: any; options: any }> = [];
@@ -202,23 +202,27 @@ describe("configured compaction models", () => {
 			streamSimple: (requestModel: any, _context: unknown, options: unknown) => {
 				streamCalls.push({ model: requestModel, options });
 				return {
-					result: async () => ({
-						role: "assistant",
-						content: [{ type: "text", text: "runtime summary" }],
-						api: "custom-api",
-						provider: "custom",
-						model: "summary",
-						usage: {
-							input: 1,
-							output: 1,
-							cacheRead: 0,
-							cacheWrite: 0,
-							totalTokens: 2,
-							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-						},
-						stopReason: "stop",
-						timestamp: Date.now(),
-					}),
+					result: async () => {
+						if (abort === "result") controller.abort();
+						if (abort === "provider") throw new DOMException("Provider aborted", "AbortError");
+						return {
+							role: "assistant",
+							content: [{ type: "text", text: "runtime summary" }],
+							api: "custom-api",
+							provider: "custom",
+							model: "summary",
+							usage: {
+								input: 1,
+								output: 1,
+								cacheRead: 0,
+								cacheWrite: 0,
+								totalTokens: 2,
+								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+							},
+							stopReason: "stop",
+							timestamp: Date.now(),
+						};
+					},
 				};
 			},
 		};
@@ -227,7 +231,7 @@ describe("configured compaction models", () => {
 			modelRegistry: {
 				find: () => model,
 				getApiKeyAndHeaders: async () => {
-					if (aborted) controller.abort();
+					if (abort === "auth") controller.abort();
 					return {
 						ok: true,
 						apiKey: "resolved-key",
@@ -255,9 +259,9 @@ describe("configured compaction models", () => {
 			},
 		}, context);
 
-		if (aborted) {
+		if (abort !== "none") {
 			expect(result).toEqual({ cancel: true });
-			expect(streamCalls).toEqual([]);
+			expect(streamCalls).toHaveLength(abort === "auth" ? 0 : 1);
 			return;
 		}
 		expect(result?.compaction.summary).toBe("runtime summary");

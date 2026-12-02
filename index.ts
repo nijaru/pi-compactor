@@ -309,13 +309,14 @@ export default function (pi: ExtensionAPI) {
 						undefined,
 						ctx.sessionManager.getSessionId(),
 					);
+					if (event.signal.aborted) return { cancel: true };
 					if (!isUsableCompactionResult(result)) {
 						console.error(`[pi-compactor] ${safeForLog(selector)} returned an empty compaction summary`);
 						break;
 					}
 					return { compaction: result };
 				} catch (error) {
-					if (event.signal.aborted || (error instanceof Error && error.name === "AbortError")) return undefined;
+					if (event.signal.aborted || (error instanceof Error && error.name === "AbortError")) return { cancel: true };
 					if (!isTransientError(error) || attempt === MAX_ATTEMPTS) {
 						console.error(`[pi-compactor] ${safeForLog(selector)} failed: ${errorSummary(error)}; trying next model`);
 						break;
@@ -324,7 +325,7 @@ export default function (pi: ExtensionAPI) {
 					console.error(
 						`[pi-compactor] ${safeForLog(selector)} transient failure (${errorSummary(error)}); retrying`,
 					);
-					if (!(await sleep(RETRY_DELAY_MS * attempt, event.signal))) return undefined;
+					if (!(await sleep(RETRY_DELAY_MS * attempt, event.signal))) return { cancel: true };
 				}
 			}
 		}

@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
 import { registerSessionResourceCleanup } from "@earendil-works/pi-ai";
-import { IdleCacheExpiry } from "./expiry";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { compact } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -121,20 +120,11 @@ export default function (pi: ExtensionAPI) {
 		continueAfterCompaction: boolean;
 		phase: "awaiting-settlement" | "compacting";
 		owned?: boolean;
-		// Idle requests never resume. The scheduler invalidates this guard on input,
-		// model/tree changes, replacement, reload, or bare SDK disposal.
-		expiry?: () => boolean;
 	};
 	type PendingResume = { id: string };
 	let pendingCompaction: PendingCompaction | undefined;
 	let pendingResume: PendingResume | undefined;
 	let unregisterCleanup: (() => void) | undefined;
-	const expiry = new IdleCacheExpiry(pi, () => !!(pendingCompaction || pendingResume), async (ctx, isCurrent) => {
-		if (!isCurrent() || pendingCompaction || pendingResume || !ctx.isIdle() || ctx.hasPendingMessages()) return false;
-		const request: PendingCompaction = { continueAfterCompaction: false, phase: "compacting", expiry: isCurrent };
-		pendingCompaction = request;
-		return runCompaction(request, ctx);
-	});
 
 	function resetLifecycle(): void {
 		// Callback closures retain their request object. Clearing the reference
@@ -163,7 +153,7 @@ export default function (pi: ExtensionAPI) {
 		}
 	}
 
-	async function runCompaction(request: PendingCompaction, ctx: ExtensionContext): Promise<boolean> {
+	async function runCompaction(request: PendingCompaction, ctx: ExtensionContext): Promise<void> {
 		request.phase = "compacting";
 		// ctx.compact is callback-based. Await its actual completion, not the
 		// session_compact event (which fires before Pi clears compaction state).
@@ -178,26 +168,18 @@ export default function (pi: ExtensionAPI) {
 				resolve(error instanceof Error ? error : new Error(String(error)));
 			}
 		});
-		if (pendingCompaction !== request) return false;
-		if (request.expiry) {
-			pendingCompaction = undefined;
-			// Let the companion's wrapper observe failure without logging provider
-			// payloads or entering the tool's recovery/resume path.
-			if (error) throw error;
-			return true;
-		}
+		if (pendingCompaction !== request) return;
 		let message = RESUME_MESSAGE;
 		if (error && !/^already compacted$/i.test(error.message.trim())) {
 			console.error(`[pi-compactor] compaction failed: ${errorSummary(error)}`);
 			if (error.name === "AbortError" || /cancelled/i.test(error.message)) {
 				pendingCompaction = undefined;
-				return false;
+				return;
 			}
 			message = RESUME_AFTER_FAILURE_MESSAGE;
 		}
 		pendingCompaction = undefined;
 		if (request.continueAfterCompaction) dispatchResume(message);
-		return !error;
 	}
 
 	pi.on("before_agent_start", (event) => {
@@ -253,12 +235,6 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("session_before_compact", async (event, ctx) => {
-		const idleRequest = pendingCompaction?.expiry;
-		if (idleRequest && (!idleRequest() || ctx.hasPendingMessages())) {
-			pendingCompaction = undefined;
-			return { cancel: true };
-		}
-		if (!idleRequest) expiry.stop();
 		// Claim only the first manual compaction event after ctx.compact starts.
 		// A later manual event is a competing /compact request; cancel it rather
 		// than letting two compactions mutate the session concurrently.
@@ -278,9 +254,6 @@ export default function (pi: ExtensionAPI) {
 		// observe it so behavior does not depend on extension registration order.
 		if (event.reason === "threshold" || event.reason === "overflow") pendingCompaction = undefined;
 
-		// The companion owns cached-only requests and must cancel on failure.
-		// Never race it with configured-model or default-fallback summarization.
-		if (idleRequest) return undefined;
 		const selectors = readModelSelectors(pi, ctx);
 
 		for (const selector of selectors) {
@@ -356,7 +329,6 @@ export default function (pi: ExtensionAPI) {
 		// A canceled run must not start deferred work. An already-started
 		// ctx.compact owns its completion/error callback.
 		if (event.aborted && pendingCompaction?.phase !== "compacting") {
-			expiry.stop();
 			resetLifecycle();
 			return;
 		}
@@ -367,38 +339,25 @@ export default function (pi: ExtensionAPI) {
 		if (pendingCompaction?.phase === "awaiting-settlement" && ctx.isIdle()) {
 			await runCompaction(pendingCompaction, ctx);
 		}
-		if (!event.aborted && !pendingCompaction && !pendingResume) expiry.start(ctx);
 	});
 	pi.on("session_start", (_event, ctx) => {
 		resetThrottle();
 		resetLifecycle();
-		expiry.reset();
 		unregisterCleanup?.();
 		const sessionId = ctx.sessionManager.getSessionId();
 		unregisterCleanup = registerSessionResourceCleanup((id) => {
 			if (id !== undefined && id !== sessionId) return;
-			expiry.stop();
 			resetLifecycle();
 			unregisterCleanup?.();
 			unregisterCleanup = undefined;
 		});
-		expiry.start(ctx);
 	});
-	// Invalidate expiry ownership without clearing an already-started request:
-	// its guard cancels at session_before_compact if input arrives in Pi's abort await.
-	pi.on("agent_start", () => expiry.stop());
-	pi.on("input", () => { expiry.stop(); });
-	pi.on("session_before_switch", () => { expiry.stop(); });
-	pi.on("session_before_fork", () => { expiry.stop(); });
-	pi.on("session_before_tree", () => { expiry.stop(); });
 	pi.on("session_tree", () => {
-		expiry.stop();
 		resetThrottle();
 		resetLifecycle();
 	});
-	pi.on("model_select", () => { expiry.stop(); resetThrottle(); });
+	pi.on("model_select", resetThrottle);
 	pi.on("session_shutdown", () => {
-		expiry.stop();
 		unregisterCleanup?.();
 		unregisterCleanup = undefined;
 		resetThrottle();

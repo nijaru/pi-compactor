@@ -46,27 +46,7 @@ The project file is `<pi-config-dir>/compaction-policy.json` (normally `.pi/comp
 
 Configured models are retried only for transient failures. Empty summaries, permanent failures, invalid selectors, and missing authentication fall back to the next configured model and finally Pi's default. When the companion [`pi-provider-compaction`](https://github.com/nijaru/pi-provider-compaction) extension is installed, leave `compaction-model` unset so its provider-native adapter can own the saved compaction details. Without a provider-native adapter, Pi's default compaction path remains available.
 
-### Cache-aware idle compaction
-
-With a compatible `pi-provider-compaction` companion, pi-compactor can optionally compact shortly before estimated cache expiry. Configure the top-level `compactor` object in Pi's `settings.json`:
-
-```json
-{
-  "compactor": {
-    "compactBeforeExpiry": false,
-    "leadTimeSeconds": 30,
-    "minContextTokens": 50000
-  }
-}
-```
-
-These are the defaults. `leadTimeSeconds` is bounded to 1–300; `minContextTokens` is a non-negative integer. Settings are read from Pi's merged settings at idle boundaries and during idle refresh; the extension never writes them. Reload after editing settings files.
-
-TTL is a **best-effort model estimate**, not a provider guarantee. Missing lifetime metadata stays unknown. Cache expiry adds no status-bar item, context-hint text, or slash command.
-
-Pre-expiry compaction is off by default. When enabled, it runs only while idle, with no pending input or compaction/resume, and only if `compaction.enabled` is not false. It requires enough actual context tokens (or the companion's measured input usage), a prepared cached-summary path, observed cached usage, and a known, unexpired estimated TTL. Idle refresh tracks Pi's cache warmer; a newer warm cycle postpones the attempt. There is at most one attempt per cache cycle. Both extensions recheck shared transaction ownership and pending input before paid work, regardless of their load order. Abandoned or declined requests are not reported as completed. Missing companions, failures, and expired or unknown TTL never fall back to ordinary summarization.
-
-Idle expiry never starts a continuation. Normal model-driven task-boundary timing and the tool's explicit `continueAfterCompaction` choice are unchanged. Leave `compaction-model` unset for companion-native compaction.
+Pi-compactor starts compaction only when the model calls `compact`. Idle cache expiry is handled separately by the optional `pi-cache-policy` extension.
 
 ## Development
 

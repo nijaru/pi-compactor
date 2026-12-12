@@ -17,7 +17,6 @@ function fixture() {
 	register({
 		events: createEventBus(),
 		getFlag: () => undefined,
-		getSettings: () => ({}),
 		registerCommand: () => undefined,
 		registerFlag: () => {},
 		registerTool: (definition: any) => { tool = definition; },

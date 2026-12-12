@@ -46,7 +46,7 @@ The project file is `<pi-config-dir>/compaction-policy.json` (normally `.pi/comp
 
 Configured models are retried only for transient failures. Empty summaries, permanent failures, invalid selectors, and missing authentication fall back to the next configured model and finally Pi's default. When the companion [`pi-provider-compaction`](https://github.com/nijaru/pi-provider-compaction) extension is installed, leave `compaction-model` unset so its provider-native adapter can own the saved compaction details. Without a provider-native adapter, Pi's default compaction path remains available.
 
-Pi-compactor starts compaction only when the model calls `compact`. Idle cache expiry is handled separately by the optional `pi-cache-policy` extension.
+Pi-compactor starts compaction only when the model calls `compact`. Idle cache expiry is handled separately by the optional `pi-idle-compaction` extension.
 
 ## Development
 

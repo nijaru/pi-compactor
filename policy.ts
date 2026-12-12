@@ -15,12 +15,15 @@ const MAX_MODEL_SELECTORS = 8;
 const MAX_SELECTOR_LENGTH = 512;
 
 // ── Context hint thresholds ─────────────────────────────────────────────
-// Small windows: 50%; large windows: 128k tokens gives the model early notice
-// to choose a task boundary. This heuristic is not a model quality or price tier.
+// Give early notice at half the window, capped at 128k. This is not a model
+// quality or price tier.
+function firstHintTokens(window: number): number {
+	return Math.min(window * 0.5, 128_000);
+}
+
 export function hintPercent(window: number): number {
 	if (!Number.isFinite(window) || window <= 0) return 50;
-	if (window <= 128_000) return 50;
-	return Math.max(1, Math.round((128_000 / window) * 100));
+	return Math.max(1, Math.round((firstHintTokens(window) / window) * 100));
 }
 
 export function formatTokens(n: number): string {
@@ -44,7 +47,7 @@ export interface ContextUsageLike {
 }
 
 /**
- * Trigger: percent or the absolute token floor reaches the hint threshold.
+ * Use the token count when available, otherwise fall back to the percentage.
  * Throttle: skip when both deltas are below their thresholds.
  *
  * 128k → first at 64k (50%), then ~72k, 80k… (percent delta ~6k dominates)
@@ -59,7 +62,7 @@ export function shouldInject(
 	const window = usage.contextWindow;
 	if (!Number.isFinite(window) || window <= 0) return false;
 
-	const minimumTokens = window <= 128_000 ? window * 0.5 : 128_000;
+	const minimumTokens = firstHintTokens(window);
 	const tokensKnown = usage.tokens !== null && Number.isFinite(tokens);
 	const percentKnown = usage.percent !== null && Number.isFinite(percent);
 	const reachedThreshold = tokensKnown

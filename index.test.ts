@@ -43,15 +43,27 @@ test("compactor adds no slash commands", () => {
 });
 
 describe("context hints", () => {
-	test("uses a 50% floor for small windows and a token floor for large windows", () => {
+	test.each([
+		[128_000, 64_000],
+		[131_072, 65_536],
+		[200_000, 100_000],
+		[256_000, 128_000],
+		[262_144, 128_000],
+	])("first hint for a %i-token window starts at %i tokens", (contextWindow, threshold) => {
+		const last = { tokens: 0, percent: 0 };
+		const percent = hintPercent(contextWindow);
+		expect(shouldInject({ tokens: threshold - 1, percent, contextWindow }, last)).toBe(false);
+		expect(shouldInject({ tokens: threshold, percent, contextWindow }, last)).toBe(true);
+	});
+
+	test("uses rounded percentages only when token counts are unavailable", () => {
 		expect(hintPercent(128_000)).toBe(50);
 		expect(hintPercent(1_000_000)).toBe(13);
-		expect(hintPercent(200_000)).toBe(64);
+		expect(hintPercent(200_000)).toBe(50);
 		expect(hintPercent(100_000_000)).toBe(1);
-		expect(shouldInject({ tokens: 64_000, percent: 50, contextWindow: 128_000 }, { tokens: 0, percent: 0 })).toBe(true);
-		expect(shouldInject({ tokens: 100_000, percent: 50, contextWindow: 200_000 }, { tokens: 0, percent: 0 })).toBe(false);
-		expect(shouldInject({ tokens: 127_000, percent: 63, contextWindow: 200_000 }, { tokens: 0, percent: 0 })).toBe(false);
-		expect(shouldInject({ tokens: 128_000, percent: 64, contextWindow: 200_000 }, { tokens: 0, percent: 0 })).toBe(true);
+		const last = { tokens: 0, percent: 0 };
+		expect(shouldInject({ tokens: null, percent: 49, contextWindow: 200_000 }, last)).toBe(false);
+		expect(shouldInject({ tokens: null, percent: 50, contextWindow: 200_000 }, last)).toBe(true);
 		expect(shouldInject({ tokens: 128_000, percent: 1, contextWindow: 8_535_000 }, { tokens: 0, percent: 0 })).toBe(true);
 		expect(shouldInject({ tokens: 127_000, percent: 12, contextWindow: 1_000_000 }, { tokens: 0, percent: 0 })).toBe(false);
 		expect(shouldInject({ tokens: 128_000, percent: 12, contextWindow: 1_000_000 }, { tokens: 0, percent: 0 })).toBe(true);

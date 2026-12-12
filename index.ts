@@ -190,7 +190,9 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	// ── Context usage awareness ──────────────────────────────────────────
-	pi.on("context", (event, ctx) => {
+	// Changing the list in "context" folds later prompt/tool patches into the
+	// leading system message, invalidating the cached prefix on hint turns.
+	pi.on("context_with_system", (event, ctx) => {
 		const usage = ctx.getContextUsage();
 		if (!usage) return;
 		if (throttle.contextWindow !== undefined && throttle.contextWindow !== usage.contextWindow) resetThrottle();

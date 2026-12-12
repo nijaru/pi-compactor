@@ -84,7 +84,7 @@ describe("context hints", () => {
 	])("context hint conveys measured usage: $text", ({ usage, cost, text }) => {
 		const { handlers } = fixture();
 		const event = { messages: [] as Array<{ content: string }> };
-		handlers.get("context")!(event, { model: cost ? { cost } : undefined, getContextUsage: () => usage });
+		handlers.get("context_with_system")!(event, { model: cost ? { cost } : undefined, getContextUsage: () => usage });
 		expect(event.messages).toEqual([expect.objectContaining({ content: text })]);
 	});
 });

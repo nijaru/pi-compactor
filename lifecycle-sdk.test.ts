@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { InMemoryCredentialStore, InMemoryModelsStore, fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
+import { InMemoryCredentialStore, InMemoryModelsStore, fauxAssistantMessage, fauxProvider, fauxToolCall, type Message } from "@earendil-works/pi-ai";
 import {
 	createAgentSession,
 	DefaultResourceLoader,
@@ -41,6 +41,27 @@ async function fixture(extra?: ExtensionFactory, { extraFirst = false, configure
 	await session.bindExtensions({ onError: error => errors.push(error) });
 	return { session, faux, errors, cleanup: async () => { session.dispose(); await rm(directory, { recursive: true, force: true }); } };
 }
+
+test("SDK usage hints preserve the cached prefix across a tool change", async () => {
+	const f = await fixture();
+	try {
+		const requests: Message[][] = [];
+		const capture = ({ messages }: { messages: Message[] }) => {
+			requests.push(messages);
+			return fauxAssistantMessage("Done.");
+		};
+		f.faux.setResponses([capture, capture]);
+		await f.session.prompt("First request");
+		f.session.setActiveToolsByName([]);
+		// Cross the faux model's half-window threshold on the next request.
+		await f.session.prompt("x".repeat(280_000));
+		expect(f.errors).toEqual([]);
+		const [first, hinted] = requests;
+		expect(hinted.at(-1)).toMatchObject({ role: "user", content: expect.stringMatching(/^\[ctx /) });
+		expect(hinted.slice(0, first.length)).toEqual(first);
+		expect(hinted.slice(first.length).some(message => message.role === "system")).toBe(true);
+	} finally { await f.cleanup(); }
+});
 
 test.each([
 	{ continueAfterCompaction: true, configuredModel: true },

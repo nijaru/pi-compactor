@@ -371,8 +371,7 @@ export default function (pi: ExtensionAPI) {
 		description: "Compact context and choose whether to continue the active user task afterward.",
 		promptSnippet: "Compact context yourself at task boundaries",
 		promptGuidelines: [
-			"A [ctx] hint is informational, not a trigger. Finish the current edit, check, or bug-fix step before compacting; do not interrupt it merely to respond to a hint.",
-			"Compact at a completed, verified task or phase boundary. The overall user request may still have unfinished authorized work; preserve its goal, next action, and blockers. A checkpoint is not completion of the user request.",
+			"Use [ctx] hints to reassess context. Compact at natural boundaries when much of the history is no longer useful.",
 			"Set continueAfterCompaction=true to continue unfinished authorized work, including pending checks or authorized delivery, or give a still-needed final response. A recap or handoff alone does not complete unfinished work. Set false only when no follow-up turn should occur.",
 			"No user permission needed; this is your context management tool.",
 			"Include instructions for what to preserve: current task, changed files, decisions, blockers, and next command.",

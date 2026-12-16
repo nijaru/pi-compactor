@@ -12,14 +12,9 @@ pi install npm:@nijaru/pi-compactor
 
 ## How it works
 
-At a task or phase boundary, the model can compact history it no longer needs without waiting for a usage hint such as `[ctx 128k/1m]`. It calls `compact` with optional preservation instructions and a required `intent`:
+When a new phase of work makes most of the history stale, the model can call `compact` without waiting for a usage hint. The only argument is an optional `instructions` string describing what to preserve. If the task is complete, the model should answer normally instead.
 
-- `resume`: End the run, compact, then start a hidden turn to continue unfinished work, including checks or authorized delivery.
-- `after_reply`: Give the final answer on the next turn, then compact without starting another turn. A tool result alone doesn't count as an answer.
-
-In 0.0.14, `intent` replaces `continueAfterCompaction`. Existing tool callers should use `resume` for unfinished work or `after_reply` before the final answer. More tool work cancels `after_reply`.
-
-The extension waits for the run to settle before calling Pi's built-in compactor. It drops the request on abort, a failed or missing reply, pending input, or a competing compaction. Pi can still compact between the tool result and the reply if its threshold is crossed.
+The tool ends the current run. Once it settles, the extension calls Pi's built-in compactor and starts one hidden turn to continue the task. An intermediate checkpoint isn't a stopping point. If summarization fails, the model can continue with the existing context. If Pi automatically compacts first, the extension uses that summary and resumes without compacting again. Cancellation, new input, or a manual `/compact` can supersede the request.
 
 The first hint appears when usage reaches 50% of the context window or 128k tokens, whichever comes first. Later hints are throttled by both percentage and token deltas. If the model declares tiered prices, a hint such as `[est. pricing tier >272k]` marks a crossed pricing threshold; large contexts alone do not imply higher rates or trigger compaction. Pi's own automatic threshold is controlled by `compaction.reserveTokens` in Pi's `settings.json`; this extension does not add another context-pressure trigger.
 

@@ -24,6 +24,6 @@ Run `bun run check` (tests and typecheck). Pi loads the TypeScript source; there
 
 ## Don't
 
-- Schedule idle compaction or override the tool’s explicit resume choice.
+- Schedule idle compaction or offer a stop-after-compaction mode.
 - Add task-boundary hint threshold configuration.
 - Add telemetry or logging beyond `console.error` for failed operations.

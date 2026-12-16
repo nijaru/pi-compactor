@@ -63,42 +63,28 @@ test("SDK usage hints preserve the cached prefix across a tool change", async ()
 	} finally { await f.cleanup(); }
 });
 
-test.each([
-	{ intent: "resume", configuredModel: true },
-	{ intent: "after_reply", configuredModel: true },
-	{ intent: "resume", configuredModel: false },
-])("SDK compaction preserves continuation intent: %j", async ({ intent, configuredModel }) => {
+test.each([true, false])("SDK resumes once with configured model: %s", async configuredModel => {
 	const preparations: Array<string | undefined> = [];
 	const f = await fixture(pi => {
 		pi.on("session_before_compact", event => { preparations.push(event.customInstructions); });
 	}, { configuredModel });
 	try {
 		f.faux.setResponses([
-			fauxAssistantMessage(fauxToolCall("compact", { intent }), { stopReason: "toolUse" }),
-			...(intent === "after_reply" ? [fauxAssistantMessage("Final answer.")] : []),
+			fauxAssistantMessage(fauxToolCall("compact", {}), { stopReason: "toolUse" }),
 			fauxAssistantMessage("Preserved task state."),
-			...(intent === "resume" ? [fauxAssistantMessage("Final continuation completed.")] : []),
+			fauxAssistantMessage("Final continuation completed."),
 		]);
 		await f.session.prompt("Finish the task and compact.");
 		// Check prompt() itself before waitForIdle can mask an early return.
 		expect(f.session.sessionManager.getBranch().filter(entry => entry.type === "compaction")).toHaveLength(1);
 		expect(f.session.isCompacting).toBe(false);
 		const resumes = f.session.messages.filter(message => message.role === "custom" && message.customType === "pi-compactor-resume");
-		expect(resumes).toHaveLength(intent === "resume" ? 1 : 0);
+		expect(resumes).toHaveLength(1);
 		expect(preparations).toHaveLength(1);
-		if (intent === "resume") {
-			expect(preparations[0]).toContain("Preserve the active user request");
-			expect(preparations[0]).toContain("pending implementation, verification, or delivery");
-			expect(resumes[0]).toMatchObject({ display: false, content: expect.stringContaining("a recap or handoff does not finish that work") });
-			expect(f.session.getLastAssistantText()).toBe("Final continuation completed.");
-		} else {
-			expect(preparations[0]).toBeUndefined();
-			const branch = f.session.sessionManager.getBranch();
-			const answer = branch.findIndex(entry => entry.type === "message" && entry.message.role === "assistant" &&
-				entry.message.content.some(part => part.type === "text" && part.text === "Final answer."));
-			expect(answer).toBeGreaterThan(-1);
-			expect(answer).toBeLessThan(branch.findIndex(entry => entry.type === "compaction"));
-		}
+		expect(preparations[0]).toContain("Preserve the active user request");
+		expect(preparations[0]).toContain("pending implementation, verification, or delivery");
+		expect(resumes[0]).toMatchObject({ display: false, content: expect.stringContaining("a recap or handoff does not finish that work") });
+		expect(f.session.getLastAssistantText()).toBe("Final continuation completed.");
 		expect(f.faux.state.callCount).toBe(3);
 		expect(f.errors).toEqual([]);
 		await f.session.waitForIdle();
@@ -110,7 +96,7 @@ test.each([
 	} finally { await f.cleanup(); }
 });
 
-test("SDK steering consumed before settlement cancels after_reply", async () => {
+test("SDK steering consumed before settlement cancels deferred compaction", async () => {
 	const f = await fixture(pi => {
 		pi.on("tool_result", event => {
 			if (event.toolName === "compact") pi.sendUserMessage("Change of plans.", { deliverAs: "steer" });
@@ -118,7 +104,7 @@ test("SDK steering consumed before settlement cancels after_reply", async () => 
 	});
 	try {
 		f.faux.setResponses([
-			fauxAssistantMessage(fauxToolCall("compact", { intent: "after_reply" }), { stopReason: "toolUse" }),
+			fauxAssistantMessage(fauxToolCall("compact", {}), { stopReason: "toolUse" }),
 			fauxAssistantMessage("Addressed the new request."),
 		]);
 		await f.session.prompt("Finish the task.");
@@ -129,7 +115,7 @@ test("SDK steering consumed before settlement cancels after_reply", async () => 
 	} finally { await f.cleanup(); }
 });
 
-test("SDK threshold compaction before the reply supersedes after_reply", async () => {
+test("SDK threshold compaction supersedes deferred compaction", async () => {
 	const reasons: string[] = [];
 	const f = await fixture(pi => {
 		pi.on("session_before_compact", event => { reasons.push(event.reason); });
@@ -138,7 +124,7 @@ test("SDK threshold compaction before the reply supersedes after_reply", async (
 		f.session.settingsManager.setCompactionEnabled(true);
 		f.faux.setResponses([
 			fauxAssistantMessage(fauxToolCall("compact", {
-				intent: "after_reply", instructions: "x".repeat(f.faux.getModel().contextWindow * 4),
+				instructions: "x".repeat(f.faux.getModel().contextWindow * 4),
 			}), { stopReason: "toolUse" }),
 			fauxAssistantMessage("Threshold summary."),
 			fauxAssistantMessage("Final answer."),
@@ -146,20 +132,6 @@ test("SDK threshold compaction before the reply supersedes after_reply", async (
 		await f.session.prompt("Finish the task.");
 		expect(reasons).toEqual(["threshold"]);
 		expect(f.session.getLastAssistantText()).toBe("Final answer.");
-		expect(f.errors).toEqual([]);
-	} finally { await f.cleanup(); }
-});
-
-test.each(["error", "length", "aborted", "stop"] as const)("SDK skips after_reply without a complete answer (%s)", async stopReason => {
-	const f = await fixture();
-	try {
-		f.faux.setResponses([
-			fauxAssistantMessage(fauxToolCall("compact", { intent: "after_reply" }), { stopReason: "toolUse" }),
-			fauxAssistantMessage(stopReason === "stop" ? "  " : "Partial", { stopReason }),
-		]);
-		await f.session.prompt("Finish the task.");
-		expect(f.faux.state.callCount).toBe(2);
-		expect(f.session.sessionManager.getBranch().some(entry => entry.type === "compaction")).toBe(false);
 		expect(f.errors).toEqual([]);
 	} finally { await f.cleanup(); }
 });
@@ -201,7 +173,7 @@ test.each(["run", "compaction"])("SDK cancellation of %s does not dispatch a con
 	});
 	try {
 		f.faux.setResponses([
-			fauxAssistantMessage(fauxToolCall("compact", { intent: "resume" }), { stopReason: "toolUse" }),
+			fauxAssistantMessage(fauxToolCall("compact", {}), { stopReason: "toolUse" }),
 			fauxAssistantMessage("Preserved task state."),
 		]);
 		await f.session.prompt("Finish the task and compact.");
@@ -234,26 +206,27 @@ test.each([true, false])("SDK awaits busy startup hooks registered before compac
 	let prompt: Promise<void> | undefined;
 	try {
 		f.faux.setResponses([
-			fauxAssistantMessage(fauxToolCall("compact", { intent: "resume" }), { stopReason: "toolUse" }),
+			fauxAssistantMessage(fauxToolCall("compact", {}), { stopReason: "toolUse" }),
 			fauxAssistantMessage("First summary."),
-			fauxAssistantMessage(fauxToolCall("compact", { intent: "after_reply" }), { stopReason: "toolUse" }),
-			fauxAssistantMessage("Final answer."),
+			fauxAssistantMessage(fauxToolCall("compact", {}), { stopReason: "toolUse" }),
 			fauxAssistantMessage("Second summary."),
 			// The resumed custom-message turn can be split at the retention cut.
 			fauxAssistantMessage("Preserved resumed turn prefix."),
+			fauxAssistantMessage("Final answer."),
 		]);
 		let finished = false;
-		prompt = f.session.prompt("Compact, continue, then compact without continuing.").then(() => { finished = true; });
+		prompt = f.session.prompt("Compact, continue, then compact and finish.").then(() => { finished = true; });
 		await startup;
 		expect(finished).toBe(false);
 		release();
 		await prompt;
 		await f.session.waitForIdle();
-		expect(customStarts).toBe(1);
+		expect(customStarts).toBe(2);
 		expect(f.session.sessionManager.getBranch().filter(entry => entry.type === "compaction")).toHaveLength(2);
 		// Compaction may remove the recovery message from active model context;
-		// the persisted branch still proves there was exactly one dispatch.
-		expect(f.session.sessionManager.getBranch().filter(entry => entry.type === "custom_message" && entry.customType === "pi-compactor-resume")).toHaveLength(1);
+		// the persisted branch still proves there was one dispatch per compaction.
+		expect(f.session.sessionManager.getBranch().filter(entry => entry.type === "custom_message" && entry.customType === "pi-compactor-resume")).toHaveLength(2);
+		expect(f.session.getLastAssistantText()).toBe("Final answer.");
 		expect(f.faux.state.callCount).toBe(6);
 		expect(f.errors).toEqual([]);
 	} finally {

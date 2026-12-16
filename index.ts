@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { StringEnum, registerSessionResourceCleanup } from "@earendil-works/pi-ai";
+import { registerSessionResourceCleanup } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { compact } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -116,11 +116,12 @@ export default function (pi: ExtensionAPI) {
 		throttle.contextWindow = undefined;
 	};
 	type PendingCompaction = {
-		instructions?: string;
-		intent: "resume" | "after_reply";
-		phase: "awaiting-reply" | "awaiting-settlement" | "compacting";
-		owned?: boolean;
+		instructions: string;
+		phase: "awaiting-settlement" | "summarized" | "starting" | "compacting";
 	};
+	function isDeferred(request: PendingCompaction | undefined): request is PendingCompaction & { phase: "awaiting-settlement" | "summarized" } {
+		return request?.phase === "awaiting-settlement" || request?.phase === "summarized";
+	}
 	type PendingResume = { id: string };
 	let pendingCompaction: PendingCompaction | undefined;
 	let pendingResume: PendingResume | undefined;
@@ -154,7 +155,7 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	async function runCompaction(request: PendingCompaction, ctx: ExtensionContext): Promise<void> {
-		request.phase = "compacting";
+		request.phase = "starting";
 		// ctx.compact is callback-based. Await its actual completion, not the
 		// session_compact event (which fires before Pi clears compaction state).
 		const error = await new Promise<Error | undefined>((resolve) => {
@@ -179,7 +180,7 @@ export default function (pi: ExtensionAPI) {
 			message = RESUME_AFTER_FAILURE_MESSAGE;
 		}
 		pendingCompaction = undefined;
-		if (request.intent === "resume" && !ctx.hasPendingMessages()) dispatchResume(message);
+		if (!ctx.hasPendingMessages()) dispatchResume(message);
 	}
 
 	pi.on("before_agent_start", (event) => {
@@ -241,20 +242,19 @@ export default function (pi: ExtensionAPI) {
 		// A later manual event is a competing /compact request; cancel it rather
 		// than letting two compactions mutate the session concurrently.
 		if (event.reason === "manual" && pendingCompaction) {
-			if (pendingCompaction.phase !== "compacting") {
+			if (isDeferred(pendingCompaction)) {
 				// A user /compact request won before the deferred tool request
 				// started. Release the tool request so settlement cannot start a
 				// second compaction while this one is summarizing.
 				pendingCompaction = undefined;
 			} else {
-				if (pendingCompaction.owned) return { cancel: true };
-				pendingCompaction.owned = true;
+				if (pendingCompaction.phase === "compacting") return { cancel: true };
+				pendingCompaction.phase = "compacting";
 			}
 		}
-		// Pi owns automatic compaction and overflow recovery (including retries).
-		// Release our request without adding another continuation. Let all handlers
-		// observe it so behavior does not depend on extension registration order.
-		if (event.reason === "threshold" || event.reason === "overflow") pendingCompaction = undefined;
+		// A threshold summary can satisfy the tool request, but Pi won't retry
+		// a terminating tool turn. Keep the continuation until settlement.
+		if (event.reason === "overflow" || event.willRetry) pendingCompaction = undefined;
 
 		const selectors = readModelSelectors(pi, ctx);
 
@@ -311,33 +311,29 @@ export default function (pi: ExtensionAPI) {
 	// A saved compaction is authoritative even when another extension or /compact
 	// won the race. Reconcile it before ctx.compact's callback so an abandoned
 	// callback cannot leave the tool permanently in flight or resume twice.
-	pi.on("session_compact", () => {
+	pi.on("session_compact", (event) => {
 		resetThrottle();
 		const request = pendingCompaction;
 		// ctx.compact emits session_compact before its completion callback and while
 		// Pi still rejects new prompts. The callback is the completion boundary for
 		// our own request; a competing compaction has no such callback to wait for.
-		if (request && !request.owned) {
+		if (request?.phase === "awaiting-settlement" && event.reason === "threshold" && !event.willRetry) {
+			request.phase = "summarized";
+		} else if (request && request.phase !== "compacting") {
 			// A competing /compact or Pi compaction owns this saved result. Do not
 			// emit the tool's recovery prompt for a compaction it did not start.
 			pendingCompaction = undefined;
 		}
 	});
-	// Settlement carries only an abort flag. Require a real reply *after* the
-	// tool call, and discard stale requests when queued input reaches the run.
-	pi.on("message_end", ({ message }) => {
-		const request = pendingCompaction;
-		if (!request || request.phase === "compacting") return;
-		if (message.role === "user" || message.role === "custom") {
+	pi.on("session_compact_failed", (event) => {
+		if (event.reason === "threshold" && event.aborted && isDeferred(pendingCompaction)) {
 			pendingCompaction = undefined;
-			return;
 		}
-		if (message.role !== "assistant") return;
-		if (request.intent === "after_reply" && message.stopReason === "stop" &&
-			!message.content.some(part => part.type === "toolCall") &&
-			message.content.some(part => part.type === "text" && part.text.trim())) {
-			request.phase = "awaiting-settlement";
-		} else {
+	});
+	// Steering or another turn can consume queued input before settlement.
+	pi.on("message_end", ({ message }) => {
+		if (!isDeferred(pendingCompaction)) return;
+		if (message.role === "user" || message.role === "custom" || message.role === "assistant") {
 			pendingCompaction = undefined;
 		}
 	});
@@ -346,9 +342,14 @@ export default function (pi: ExtensionAPI) {
 		// pending here belongs to a delivery that never started, so clear it rather
 		// than rejecting every later compact request.
 		pendingResume = undefined;
-		if (!pendingCompaction || pendingCompaction.phase === "compacting") return;
-		if (event.aborted || pendingCompaction.phase === "awaiting-reply" || !ctx.isIdle() || ctx.hasPendingMessages()) {
+		if (!isDeferred(pendingCompaction)) return;
+		if (event.aborted || !ctx.isIdle() || ctx.hasPendingMessages()) {
 			pendingCompaction = undefined;
+			return;
+		}
+		if (pendingCompaction.phase === "summarized") {
+			pendingCompaction = undefined;
+			dispatchResume(RESUME_MESSAGE);
 			return;
 		}
 		// Pi marks the run idle before awaiting agent_settled handlers, so compact's
@@ -385,11 +386,11 @@ export default function (pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "compact",
 		label: "Compact",
-		description: "Compact now and resume work, or compact after your final reply.",
+		description: "Compact context and resume the active task.",
 		promptSnippet: "Compact stale context at task or phase boundaries",
 		promptGuidelines: [
 			"Compact proactively when switching tasks or phases if most history is stale. No [ctx] hint or permission needed.",
-			"Call alone: resume for unfinished work (including checks and delivery); after_reply when ready to answer next.",
+			"Call compact alone only when work remains, including checks or delivery. If ready to answer, reply normally instead.",
 		],
 		parameters: Type.Object({
 			instructions: Type.Optional(
@@ -398,15 +399,9 @@ export default function (pi: ExtensionAPI) {
 						"Preserve task, files, decisions, blockers and next step.",
 				}),
 			),
-			intent: StringEnum(["resume", "after_reply"] as const, {
-				description: "resume: compact now, then continue. after_reply: answer next, then compact and stop.",
-			}),
 		}),
 		executionMode: "sequential",
 		async execute(_toolCallId, params) {
-			if (params.intent !== "resume" && params.intent !== "after_reply") {
-				throw new Error("Choose an explicit compact intent: resume or after_reply.");
-			}
 			if (pendingCompaction || pendingResume) {
 				// Reject before accepting another request so the failed call cannot
 				// queue a second compaction.
@@ -414,22 +409,17 @@ export default function (pi: ExtensionAPI) {
 			}
 
 			pendingCompaction = {
-				instructions: params.intent === "resume"
-					? [params.instructions, CONTINUATION_CONTEXT].filter(Boolean).join("\n\n")
-					: params.instructions,
-				intent: params.intent,
-				phase: params.intent === "resume" ? "awaiting-settlement" : "awaiting-reply",
+				instructions: [params.instructions, CONTINUATION_CONTEXT].filter(Boolean).join("\n\n"),
+				phase: "awaiting-settlement",
 			};
 
 			return {
 				content: [{
 					type: "text",
-					text: params.intent === "resume"
-						? "Compaction scheduled; unfinished work will resume after it finishes."
-						: "Send your final answer now. Compaction follows your reply; no follow-up turn will start.",
+					text: "Compaction scheduled; unfinished work will resume after it finishes.",
 				}],
 				details: {},
-				terminate: params.intent === "resume",
+				terminate: true,
 			};
 		},
 	});

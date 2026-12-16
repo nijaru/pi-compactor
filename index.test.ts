@@ -179,6 +179,9 @@ describe("compaction safety helpers", () => {
 	test("accepts only non-empty summaries", () => {
 		expect(isUsableCompactionResult({ summary: " useful " })).toBe(true);
 		expect(isUsableCompactionResult({ summary: "   " })).toBe(false);
+		const files = "<read-files>\na.ts\n</read-files>\n<modified-files>\nb.ts\n</modified-files>";
+		expect(isUsableCompactionResult({ summary: files })).toBe(false);
+		expect(isUsableCompactionResult({ summary: "Work remaining\n" + files })).toBe(true);
 		expect(isUsableCompactionResult(undefined)).toBe(false);
 	});
 

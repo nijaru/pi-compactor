@@ -241,6 +241,7 @@ export function isUsableCompactionResult(result: unknown): result is { summary: 
 		result !== null &&
 		"summary" in result &&
 		typeof (result as { summary?: unknown }).summary === "string" &&
-		(result as { summary: string }).summary.trim().length > 0
+		// Pi appends file lists even when the model returned no text.
+		(result as { summary: string }).summary.replace(/<(read-files|modified-files)>[\s\S]*?<\/\1>/g, "").trim().length > 0
 	);
 }

@@ -18,7 +18,7 @@ The tool ends the current run. Once it settles, the extension calls Pi's built-i
 
 The first hint appears when usage reaches 50% of the context window or 128k tokens, whichever comes first. Later hints are throttled by both percentage and token deltas. If the model declares tiered prices, a hint such as `[est. pricing tier >272k]` marks a crossed pricing threshold; large contexts alone do not imply higher rates or trigger compaction. Pi's own automatic threshold is controlled by `compaction.reserveTokens` in Pi's `settings.json`; this extension does not add another context-pressure trigger.
 
-Pi or a provider extension generates the summary. `pi-compactor` does not select a summarization model. Idle cache expiry is handled separately by the optional `pi-idle-compaction` extension.
+Pi or a provider extension generates the summary. `pi-compactor` does not select a summarization model.
 
 ## Development
 

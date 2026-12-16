@@ -125,7 +125,20 @@ test("cancelling threshold compaction also cancels the deferred request", async 
 	expect(f.messages).toHaveLength(0);
 });
 
-test("a saved rival compaction invalidates an unowned callback", async () => {
+test.each([true, false])("structured manual cancellation overrides callback wording (%s)", async aborted => {
+	const f = fixture();
+	await f.tool.execute("compact", {});
+	const settled = f.emit("agent_settled");
+	await f.emit("session_before_compact", { reason: "manual" });
+	f.emit("session_compact_failed", { reason: "manual", aborted });
+	f.requests[0].onError(new Error(aborted ? "stream closed" : "provider cancelled connection"));
+	await settled;
+	expect(f.messages).toHaveLength(aborted ? 0 : 1);
+	if (!aborted) expect(f.messages[0].content).toContain("Compaction failed");
+	if (aborted) await expect(f.tool.execute("next", {})).resolves.toMatchObject({ terminate: true });
+});
+
+test("a saved competing compaction invalidates an unowned callback", async () => {
 	const f = fixture();
 	await f.tool.execute("compact", {});
 	const settled = f.emit("agent_settled");

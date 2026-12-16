@@ -115,28 +115,29 @@ export default function (pi: ExtensionAPI) {
 		throttle.tokens = 0;
 		throttle.contextWindow = undefined;
 	};
-	type PendingCompaction = {
-		instructions: string;
-		phase: "awaiting-settlement" | "summarized" | "starting" | "compacting";
-	};
-	function isDeferred(request: PendingCompaction | undefined): request is PendingCompaction & { phase: "awaiting-settlement" | "summarized" } {
-		return request?.phase === "awaiting-settlement" || request?.phase === "summarized";
+	type Deferred = { phase: "awaiting-settlement" | "summarized"; notes?: string };
+	type Running = { phase: "starting" | "compacting"; aborted?: boolean };
+	type Lifecycle = Deferred | Running | { phase: "resuming"; id: string };
+	let pending: Lifecycle | undefined;
+
+	function isDeferred(state: Lifecycle | undefined): state is Deferred {
+		return state?.phase === "awaiting-settlement" || state?.phase === "summarized";
 	}
-	type PendingResume = { id: string };
-	let pendingCompaction: PendingCompaction | undefined;
-	let pendingResume: PendingResume | undefined;
+
+	function instructions(notes?: string): string {
+		return [notes, CONTINUATION_CONTEXT].filter(Boolean).join("\n\n");
+	}
+
 	let unregisterCleanup: (() => void) | undefined;
 
 	function resetLifecycle(): void {
 		// Callback closures retain their request object. Clearing the reference
 		// invalidates them without a separate generation counter.
-		pendingCompaction = undefined;
-		pendingResume = undefined;
+		pending = undefined;
 	}
 
 	function dispatchResume(message: string): void {
-		const pending = { id: randomUUID() };
-		pendingResume = pending;
+		pending = { phase: "resuming", id: randomUUID() };
 		// Called within agent_settled: Pi queues this synchronously and awaits the
 		// new run after all settled handlers finish. No delivery timeout is needed:
 		// even slow settled/startup hooks remain owned by the original prompt().
@@ -149,19 +150,20 @@ export default function (pi: ExtensionAPI) {
 			// sendMessage is fire-and-forget, but an inactive extension can still throw
 			// synchronously. Do not leave the in-flight guard set for the rest of the
 			// session when no resume turn can start.
-			pendingResume = undefined;
+			pending = undefined;
 			console.error(`[pi-compactor] failed to schedule resume: ${errorSummary(error)}`);
 		}
 	}
 
-	async function runCompaction(request: PendingCompaction, ctx: ExtensionContext): Promise<void> {
-		request.phase = "starting";
+	async function runCompaction(notes: string | undefined, ctx: ExtensionContext): Promise<void> {
+		const request: Running = { phase: "starting" };
+		pending = request;
 		// ctx.compact is callback-based. Await its actual completion, not the
 		// session_compact event (which fires before Pi clears compaction state).
 		const error = await new Promise<Error | undefined>((resolve) => {
 			try {
 				ctx.compact({
-					customInstructions: request.instructions,
+					customInstructions: instructions(notes),
 					onComplete: () => resolve(undefined),
 					onError: resolve,
 				});
@@ -169,17 +171,15 @@ export default function (pi: ExtensionAPI) {
 				resolve(error instanceof Error ? error : new Error(String(error)));
 			}
 		});
-		if (pendingCompaction !== request) return;
+		if (pending !== request) return;
+		pending = undefined;
+		if (request.aborted) return;
 		let message = RESUME_MESSAGE;
 		if (error && !/^already compacted$/i.test(error.message.trim())) {
 			console.error(`[pi-compactor] compaction failed: ${errorSummary(error)}`);
-			if (error.name === "AbortError" || /cancelled/i.test(error.message)) {
-				pendingCompaction = undefined;
-				return;
-			}
+			if (request.aborted === undefined && (error.name === "AbortError" || /cancelled/i.test(error.message))) return;
 			message = RESUME_AFTER_FAILURE_MESSAGE;
 		}
-		pendingCompaction = undefined;
 		if (!ctx.hasPendingMessages()) dispatchResume(message);
 	}
 
@@ -187,7 +187,7 @@ export default function (pi: ExtensionAPI) {
 		if (event.messageType !== "custom" || event.message.customType !== RESUME_CUSTOM_TYPE) return;
 		const resumeId = (event.message.details as { resumeId?: unknown } | undefined)?.resumeId;
 		// Startup hooks run while busy; acknowledge by identity, not idle state.
-		if (pendingResume && pendingResume.id === resumeId) pendingResume = undefined;
+		if (pending?.phase === "resuming" && pending.id === resumeId) pending = undefined;
 	});
 
 	// ── Context usage awareness ──────────────────────────────────────────
@@ -241,20 +241,21 @@ export default function (pi: ExtensionAPI) {
 		// Claim only the first manual compaction event after ctx.compact starts.
 		// A later manual event is a competing /compact request; cancel it rather
 		// than letting two compactions mutate the session concurrently.
-		if (event.reason === "manual" && pendingCompaction) {
-			if (isDeferred(pendingCompaction)) {
+		if (event.reason === "manual" && pending && pending.phase !== "resuming") {
+			if (isDeferred(pending)) {
 				// A user /compact request won before the deferred tool request
 				// started. Release the tool request so settlement cannot start a
 				// second compaction while this one is summarizing.
-				pendingCompaction = undefined;
+				pending = undefined;
 			} else {
-				if (pendingCompaction.phase === "compacting") return { cancel: true };
-				pendingCompaction.phase = "compacting";
+				if (pending.phase === "compacting") return { cancel: true };
+				pending.phase = "compacting";
 			}
 		}
 		// A threshold summary can satisfy the tool request, but Pi won't retry
 		// a terminating tool turn. Keep the continuation until settlement.
-		if (event.reason === "overflow" || event.willRetry) pendingCompaction = undefined;
+		if (event.reason === "overflow" || event.willRetry) pending = undefined;
+		const threshold = event.reason === "threshold" && pending?.phase === "awaiting-settlement" ? pending : undefined;
 
 		const selectors = readModelSelectors(pi, ctx);
 
@@ -275,7 +276,7 @@ export default function (pi: ExtensionAPI) {
 						resolved.model,
 						resolved.apiKey,
 						resolved.headers as Record<string, string> | undefined,
-						event.customInstructions,
+						threshold ? instructions(threshold.notes) : event.customInstructions,
 						event.signal,
 						undefined,
 						resolved.stream,
@@ -289,6 +290,7 @@ export default function (pi: ExtensionAPI) {
 						console.error(`[pi-compactor] ${safeForLog(selector)} returned an empty compaction summary`);
 						break;
 					}
+					if (threshold) threshold.notes = undefined;
 					return { compaction: result };
 				} catch (error) {
 					if (event.signal.aborted || (error instanceof Error && error.name === "AbortError")) return { cancel: true };
@@ -313,50 +315,55 @@ export default function (pi: ExtensionAPI) {
 	// callback cannot leave the tool permanently in flight or resume twice.
 	pi.on("session_compact", (event) => {
 		resetThrottle();
-		const request = pendingCompaction;
+		const request = pending;
 		// ctx.compact emits session_compact before its completion callback and while
 		// Pi still rejects new prompts. The callback is the completion boundary for
 		// our own request; a competing compaction has no such callback to wait for.
 		if (request?.phase === "awaiting-settlement" && event.reason === "threshold" && !event.willRetry) {
 			request.phase = "summarized";
-		} else if (request && request.phase !== "compacting") {
+		} else if (request && request.phase !== "compacting" && request.phase !== "resuming") {
 			// A competing /compact or Pi compaction owns this saved result. Do not
 			// emit the tool's recovery prompt for a compaction it did not start.
-			pendingCompaction = undefined;
+			pending = undefined;
 		}
 	});
 	pi.on("session_compact_failed", (event) => {
-		if (event.reason === "threshold" && event.aborted && isDeferred(pendingCompaction)) {
-			pendingCompaction = undefined;
+		if (event.reason === "manual" && pending?.phase === "compacting") {
+			// Pi reports cancellation before the callback, even for generic provider errors.
+			pending.aborted = event.aborted;
+		}
+		if (event.reason === "threshold" && event.aborted && isDeferred(pending)) {
+			pending = undefined;
 		}
 	});
 	// Steering or another turn can consume queued input before settlement.
 	pi.on("message_end", ({ message }) => {
-		if (!isDeferred(pendingCompaction)) return;
+		if (!isDeferred(pending)) return;
 		if (message.role === "user" || message.role === "custom" || message.role === "assistant") {
-			pendingCompaction = undefined;
+			pending = undefined;
 		}
 	});
 	pi.on("agent_settled", async (event, ctx) => {
 		// A resume message clears this flag in before_agent_start. Anything still
 		// pending here belongs to a delivery that never started, so clear it rather
 		// than rejecting every later compact request.
-		pendingResume = undefined;
-		if (!isDeferred(pendingCompaction)) return;
+		if (pending?.phase === "resuming") pending = undefined;
+		if (!isDeferred(pending)) return;
 		if (event.aborted || !ctx.isIdle() || ctx.hasPendingMessages()) {
-			pendingCompaction = undefined;
+			pending = undefined;
 			return;
 		}
-		if (pendingCompaction.phase === "summarized") {
-			pendingCompaction = undefined;
-			dispatchResume(RESUME_MESSAGE);
+		if (pending.phase === "summarized") {
+			// Pi's default threshold summarizer has no custom-instructions hook.
+			const { notes } = pending;
+			dispatchResume(notes ? `${RESUME_MESSAGE}\n\nPre-compaction notes:\n${notes}` : RESUME_MESSAGE);
 			return;
 		}
 		// Pi marks the run idle before awaiting agent_settled handlers, so compact's
 		// abort/waitForIdle cannot deadlock here (unlike agent_before_settle).
 		// Keep prompt() awaiting compaction; synchronous sendMessage below enters
 		// Pi's deferred-settled queue, whose continuation is also awaited by Pi.
-		await runCompaction(pendingCompaction, ctx);
+		await runCompaction(pending.notes, ctx);
 	});
 	pi.on("session_start", (_event, ctx) => {
 		resetThrottle();
@@ -402,14 +409,14 @@ export default function (pi: ExtensionAPI) {
 		}),
 		executionMode: "sequential",
 		async execute(_toolCallId, params) {
-			if (pendingCompaction || pendingResume) {
+			if (pending) {
 				// Reject before accepting another request so the failed call cannot
 				// queue a second compaction.
 				throw new Error("Compaction is already in progress.");
 			}
 
-			pendingCompaction = {
-				instructions: [params.instructions, CONTINUATION_CONTEXT].filter(Boolean).join("\n\n"),
+			pending = {
+				notes: params.instructions,
 				phase: "awaiting-settlement",
 			};
 

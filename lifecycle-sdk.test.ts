@@ -115,22 +115,35 @@ test("SDK steering consumed before settlement cancels deferred compaction", asyn
 	} finally { await f.cleanup(); }
 });
 
-test("SDK threshold compaction supersedes deferred compaction", async () => {
+test.each([true, false])("SDK threshold compaction preserves notes (configured: %s)", async configuredModel => {
 	const reasons: string[] = [];
 	const f = await fixture(pi => {
 		pi.on("session_before_compact", event => { reasons.push(event.reason); });
-	});
+	}, { configuredModel });
 	try {
 		f.session.settingsManager.setCompactionEnabled(true);
+		const instructions = "Keep the parser checkpoint.";
+		const call = fauxAssistantMessage(fauxToolCall("compact", { instructions }), { stopReason: "toolUse" });
+		const requests: Message[][] = [];
 		f.faux.setResponses([
-			fauxAssistantMessage(fauxToolCall("compact", {
-				instructions: "x".repeat(f.faux.getModel().contextWindow * 4),
-			}), { stopReason: "toolUse" }),
-			fauxAssistantMessage("Threshold summary."),
-			fauxAssistantMessage("Final answer."),
+			call,
+			({ messages }: { messages: Message[] }) => {
+				requests.push(messages);
+				return fauxAssistantMessage("Threshold summary.");
+			},
+			({ messages }: { messages: Message[] }) => {
+				requests.push(messages);
+				return fauxAssistantMessage("Final answer.");
+			},
 		]);
-		await f.session.prompt("Finish the task.");
+		await f.session.prompt("x".repeat(f.faux.getModel().contextWindow * 4));
 		expect(reasons).toEqual(["threshold"]);
+		expect(requests).toHaveLength(2);
+		if (configuredModel) {
+			expect(JSON.stringify(requests[0])).toContain(`${instructions}\\n\\nPreserve the active user request`);
+		} else {
+			expect(JSON.stringify(requests[1].at(-1))).toContain(instructions);
+		}
 		expect(f.session.getLastAssistantText()).toBe("Final answer.");
 		expect(f.errors).toEqual([]);
 	} finally { await f.cleanup(); }

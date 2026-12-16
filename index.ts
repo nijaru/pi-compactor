@@ -1,21 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { registerSessionResourceCleanup } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { compact } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
 	contextPricingHint,
 	errorSummary,
 	formatTokens,
-	isTransientError,
-	isUsableCompactionResult,
-	readModelSelectors,
-	safeForLog,
 	shouldInject,
 } from "./policy";
 
-const MAX_ATTEMPTS = 2;
-const RETRY_DELAY_MS = 1_000;
 const RESUME_CUSTOM_TYPE = "pi-compactor-resume";
 const RESUME_MESSAGE =
 	"Resume the active user request. Treat any compaction summary as working context, not a response to send. If authorized work remains, take its next concrete step, including pending checks or authorized delivery; a recap or handoff does not finish that work. If the request is complete, give the final response and stop. If blocked or a consequential action needs permission, report the blocker or ask the necessary question.";
@@ -23,90 +16,6 @@ const RESUME_AFTER_FAILURE_MESSAGE =
 	`Compaction failed. Use the existing context without compacting again in this recovery turn. ${RESUME_MESSAGE}`;
 const CONTINUATION_CONTEXT =
 	"Preserve the active user request, its completion status, remaining authorized work, the next concrete action, and any blockers or missing permissions. Distinguish completed work from pending implementation, verification, or delivery. If only the final response remains, say so explicitly; do not invent more work. Compaction itself is not task completion.";
-
-type CompactionModel = Parameters<typeof compact>[1];
-type CompactionStream = NonNullable<Parameters<typeof compact>[7]>;
-type ResolvedModel = {
-	model: CompactionModel;
-	stream: CompactionStream;
-	apiKey?: string;
-	// Pi's ProviderHeaders carry `null` to delete a provider default; keep them so a
-	// configured deletion still applies to the summary request.
-	headers?: Record<string, string | null>;
-	env?: Record<string, string>;
-};
-
-function sleep(ms: number, signal: AbortSignal): Promise<boolean> {
-	if (signal.aborted) return Promise.resolve(false);
-	return new Promise((resolve) => {
-		let timer: ReturnType<typeof setTimeout>;
-		const onAbort = () => {
-			clearTimeout(timer);
-			signal.removeEventListener("abort", onAbort);
-			resolve(false);
-		};
-		timer = setTimeout(() => {
-			signal.removeEventListener("abort", onAbort);
-			resolve(true);
-		}, ms);
-		signal.addEventListener("abort", onAbort, { once: true });
-		if (signal.aborted) onAbort();
-	});
-}
-
-/** Resolve a model selector and choose the appropriate Pi dispatch path. */
-async function resolveOne(selector: string, ctx: ExtensionContext): Promise<ResolvedModel | undefined> {
-	const slash = selector.indexOf("/");
-	if (slash <= 0 || slash === selector.length - 1) {
-		console.error(`[pi-compactor] invalid model format: "${safeForLog(selector)}" (expected provider/model-id)`);
-		return undefined;
-	}
-
-	const provider = selector.slice(0, slash).trim();
-	const modelId = selector.slice(slash + 1).trim();
-	if (!provider || !modelId) {
-		console.error(`[pi-compactor] invalid model format: "${safeForLog(selector)}" (expected provider/model-id)`);
-		return undefined;
-	}
-
-	try {
-		const model = ctx.modelRegistry.find(provider, modelId);
-		if (!model) {
-			console.error(`[pi-compactor] model not found: ${safeForLog(selector)}`);
-			return undefined;
-		}
-		// Pi exposes no public isVirtualModel helper. The catalog marks virtual
-		// models with this API id; only registry dispatch runs their router.
-		// Let Pi resolve credentials for the routed physical model, not the alias.
-		if (model.api === "pi-virtual") {
-			return { model, stream: ctx.modelRegistry.streamSimple.bind(ctx.modelRegistry) };
-		}
-		const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
-		if (!auth.ok) {
-			// Auth errors may contain command-backed credential configuration. Do not log them.
-			console.error(`[pi-compactor] model auth failed for ${safeForLog(selector)}`);
-			return undefined;
-		}
-		// We already resolved this physical model's request options. Use the
-		// composed provider directly to avoid resolving them a second time.
-		const transport = ctx.modelRegistry.getProvider(model.provider);
-		if (!transport?.streamSimple) {
-			console.error(`[pi-compactor] provider unavailable for ${safeForLog(selector)}; trying next model`);
-			return undefined;
-		}
-		const requestModel = auth.baseUrl ? { ...model, baseUrl: auth.baseUrl } : model;
-		return {
-			model: requestModel,
-			stream: transport.streamSimple.bind(transport),
-			apiKey: auth.apiKey,
-			headers: auth.headers,
-			env: auth.env,
-		};
-	} catch (error) {
-		console.error(`[pi-compactor] failed to resolve ${safeForLog(selector)}: ${errorSummary(error)}`);
-		return undefined;
-	}
-}
 
 export default function (pi: ExtensionAPI) {
 	const throttle = { percent: 0, tokens: 0, contextWindow: undefined as number | undefined };
@@ -221,23 +130,7 @@ export default function (pi: ExtensionAPI) {
 		});
 	});
 
-	// ── Compaction model ────────────────────────────────────────────────
-	pi.registerFlag("compaction-model", {
-		description: "Model for compaction summaries (provider/model-id, e.g. openrouter/deepseek/deepseek-v4-flash)",
-		type: "string",
-	});
-
-	// getFlag is scoped to the registering extension. Other compaction providers
-	// must ask us for effective policy rather than reading our flag themselves.
-	pi.events.on("pi-compactor:resolve-model-policy", (request) => {
-		if (typeof request !== "object" || request === null) return;
-		const { context, respond } = request as { context?: ExtensionContext; respond?: unknown };
-		if (typeof respond !== "function" || typeof context !== "object" || context === null) return;
-		if (typeof context.cwd !== "string" || typeof context.isProjectTrusted !== "function") return;
-		respond(readModelSelectors(pi, context).length > 0);
-	});
-
-	pi.on("session_before_compact", async (event, ctx) => {
+	pi.on("session_before_compact", (event) => {
 		// Claim only the first manual compaction event after ctx.compact starts.
 		// A later manual event is a competing /compact request; cancel it rather
 		// than letting two compactions mutate the session concurrently.
@@ -255,59 +148,6 @@ export default function (pi: ExtensionAPI) {
 		// A threshold summary can satisfy the tool request, but Pi won't retry
 		// a terminating tool turn. Keep the continuation until settlement.
 		if (event.reason === "overflow" || event.willRetry) pending = undefined;
-		const threshold = event.reason === "threshold" && pending?.phase === "awaiting-settlement" ? pending : undefined;
-
-		const selectors = readModelSelectors(pi, ctx);
-
-		for (const selector of selectors) {
-			for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-				// Resolve auth for every attempt so command-backed credentials and OAuth
-				// tokens can refresh after a transient request failure.
-				if (event.signal.aborted) return { cancel: true };
-				const resolved = await resolveOne(selector, ctx);
-				if (event.signal.aborted) return { cancel: true };
-				if (!resolved) break;
-
-				try {
-					// `compact` narrows headers to strings, but Pi's provider pipeline reads
-					// the same record and treats `null` as a deletion.
-					const result = await compact(
-						event.preparation,
-						resolved.model,
-						resolved.apiKey,
-						resolved.headers as Record<string, string> | undefined,
-						threshold ? instructions(threshold.notes) : event.customInstructions,
-						event.signal,
-						undefined,
-						resolved.stream,
-						resolved.env,
-						undefined,
-						undefined,
-						ctx.sessionManager.getSessionId(),
-					);
-					if (event.signal.aborted) return { cancel: true };
-					if (!isUsableCompactionResult(result)) {
-						console.error(`[pi-compactor] ${safeForLog(selector)} returned an empty compaction summary`);
-						break;
-					}
-					if (threshold) threshold.notes = undefined;
-					return { compaction: result };
-				} catch (error) {
-					if (event.signal.aborted || (error instanceof Error && error.name === "AbortError")) return { cancel: true };
-					if (!isTransientError(error) || attempt === MAX_ATTEMPTS) {
-						console.error(`[pi-compactor] ${safeForLog(selector)} failed: ${errorSummary(error)}; trying next model`);
-						break;
-					}
-
-					console.error(
-						`[pi-compactor] ${safeForLog(selector)} transient failure (${errorSummary(error)}); retrying`,
-					);
-					if (!(await sleep(RETRY_DELAY_MS * attempt, event.signal))) return { cancel: true };
-				}
-			}
-		}
-		// All models exhausted — fall back to pi default.
-		return undefined;
 	});
 
 	// A saved compaction is authoritative even when another extension or /compact
@@ -354,7 +194,7 @@ export default function (pi: ExtensionAPI) {
 			return;
 		}
 		if (pending.phase === "summarized") {
-			// Pi's default threshold summarizer has no custom-instructions hook.
+			// Threshold compaction doesn't receive the tool's preservation notes.
 			const { notes } = pending;
 			dispatchResume(notes ? `${RESUME_MESSAGE}\n\nPre-compaction notes:\n${notes}` : RESUME_MESSAGE);
 			return;

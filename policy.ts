@@ -1,19 +1,3 @@
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import {
-	CONFIG_DIR_NAME,
-	getAgentDir,
-	hasTrustRequiringProjectResources,
-	ProjectTrustStore,
-} from "@earendil-works/pi-coding-agent";
-import { closeSync, constants as fsConstants, fstatSync, openSync, readSync } from "node:fs";
-import { join, resolve, sep } from "node:path";
-
-const PROJECT_POLICY = "compaction-policy.json";
-const AGENT_DIR_OVERRIDE = "PI_COMPACTOR_AGENT_DIR";
-const MAX_POLICY_BYTES = 64 * 1024;
-const MAX_MODEL_SELECTORS = 8;
-const MAX_SELECTOR_LENGTH = 512;
-
 // ── Context hint thresholds ─────────────────────────────────────────────
 // Give early notice at half the window, capped at 128k. This is not a model
 // quality or price tier.
@@ -85,115 +69,7 @@ export function shouldInject(
 	return percent - last.percent >= percentDelta || tokens - last.tokens >= tokenDelta;
 }
 
-function normalizeSelector(value: unknown): string | undefined {
-	if (typeof value !== "string") return undefined;
-	const selector = value.trim();
-	if (selector.length === 0 || selector.length > MAX_SELECTOR_LENGTH) return undefined;
-	return selector;
-}
-
-function parsePolicySelectors(value: unknown): string[] | undefined {
-	if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
-	if (!("models" in value) || !Array.isArray(value.models)) return undefined;
-
-	const selectors: string[] = [];
-	for (const model of value.models) {
-		const selector = normalizeSelector(model);
-		if (selector === undefined || selectors.includes(selector)) continue;
-		selectors.push(selector);
-		if (selectors.length === MAX_MODEL_SELECTORS) break;
-	}
-	return selectors;
-}
-
-function readPolicySelectors(configPath: string): string[] | undefined {
-	let fd: number | undefined;
-	try {
-		fd = openSync(configPath, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK);
-		const stat = fstatSync(fd);
-		if (!stat.isFile() || stat.size > MAX_POLICY_BYTES) return undefined;
-
-		// Read a bounded amount from the opened regular file. This avoids both
-		// FIFO blocking and a stat/read TOCTOU defeating the size limit.
-		const buffer = Buffer.allocUnsafe(MAX_POLICY_BYTES + 1);
-		let bytesRead = 0;
-		while (bytesRead < buffer.length) {
-			const count = readSync(fd, buffer, bytesRead, buffer.length - bytesRead, null);
-			if (count === 0) break;
-			bytesRead += count;
-		}
-		if (bytesRead > MAX_POLICY_BYTES) return undefined;
-		return parsePolicySelectors(JSON.parse(buffer.subarray(0, bytesRead).toString("utf8")) as unknown);
-	} catch {
-		// A malformed or unreadable policy must not prevent pi's default compaction.
-		return undefined;
-	} finally {
-		if (fd !== undefined) {
-			try {
-				closeSync(fd);
-			} catch {
-				// The policy is optional; a close failure must not break compaction.
-			}
-		}
-	}
-}
-
-type PolicyContext = Pick<ExtensionContext, "cwd" | "isProjectTrusted"> & {
-	sessionManager?: Pick<ExtensionContext["sessionManager"], "getSessionDir">;
-};
-
-function activeAgentDir(ctx: PolicyContext): string {
-	const override = process.env[AGENT_DIR_OVERRIDE]?.trim();
-	if (override) return resolve(override);
-
-	try {
-		const sessionDir = ctx.sessionManager?.getSessionDir();
-		if (sessionDir) {
-			const resolvedCwd = resolve(ctx.cwd);
-			const safePath = `--${resolvedCwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
-			const suffix = `${sep}${join("sessions", safePath)}`;
-			const resolvedSessionDir = resolve(sessionDir);
-			if (resolvedSessionDir.endsWith(suffix)) {
-				return resolvedSessionDir.slice(0, -suffix.length);
-			}
-		}
-	} catch {
-		// Fall back to Pi's configured directory when the SDK session is custom.
-	}
-	return getAgentDir();
-}
-
-function isProjectPolicyTrusted(ctx: PolicyContext, agentDir: string): boolean {
-	try {
-		if (!ctx.isProjectTrusted()) return false;
-		// Pi does not treat this custom filename as a trust-requiring resource.
-		// Also accept an explicit saved trust decision for policy-only projects.
-		return hasTrustRequiringProjectResources(ctx.cwd) || new ProjectTrustStore(agentDir).get(ctx.cwd) === true;
-	} catch {
-		return false;
-	}
-}
-
-/** Read model selectors from flag, then trusted project config, then global config. */
-export function readModelSelectors(pi: Pick<ExtensionAPI, "getFlag">, ctx: PolicyContext): string[] {
-	const rawFlag = pi.getFlag("compaction-model");
-	if (typeof rawFlag === "string" && rawFlag.trim()) {
-		const flag = normalizeSelector(rawFlag);
-		return flag ? [flag] : [];
-	}
-
-	const agentDir = activeAgentDir(ctx);
-	const configPaths = [join(agentDir, "compaction-policy.json")];
-	if (isProjectPolicyTrusted(ctx, agentDir)) configPaths.unshift(join(ctx.cwd, CONFIG_DIR_NAME, PROJECT_POLICY));
-
-	for (const configPath of configPaths) {
-		const selectors = readPolicySelectors(configPath);
-		if (selectors !== undefined) return selectors;
-	}
-	return [];
-}
-
-export function safeForLog(value: string): string {
+function safeForLog(value: string): string {
 	return value
 		.replace(/[\u0000-\u001f\u007f-\u009f]/g, "?")
 		.replace(/(authorization|api[-_ ]?key|token|secret|password)(?:\s+\w+){0,3}\s*[:=]\s*(?:bearer\s+)?\S+/gi, "$1=[redacted]")
@@ -218,30 +94,4 @@ export function errorSummary(error: unknown): string {
 	if (status !== undefined) return `HTTP ${status}`;
 	if (error instanceof Error) return safeForLog(error.message || error.name || "provider error");
 	return safeForLog(String(error));
-}
-
-export function isTransientError(error: unknown): boolean {
-	if (error instanceof Error && error.name === "AbortError") return false;
-	const message = error instanceof Error ? error.message : String(error);
-	if (/GoUsageLimitError|FreeUsageLimitError|Monthly usage limit reached|usage[_ ]limit[_ ]reached|usage[_ ]not[_ ]included|available balance|insufficient[_ ]quota|out of budget|quota exceeded|billing|payment required/i.test(message)) {
-		return false;
-	}
-
-	const status = errorStatus(error);
-	if (status !== undefined) return status === 408 || status === 425 || status === 429 || status >= 500;
-
-	return /overloaded|rate.?limit|too many requests|(?:^|\D)(?:408|425|429|500|502|503|504|524)(?:\D|$)|service.?unavailable|server.?error|internal.?error|provider.?returned.?error|network.?error|connection.?error|connection.?refused|connection.?lost|connection.?reset|fetch failed|upstream.?connect|socket hang up|timed.?out|timeout|econnreset|econnrefused/i.test(
-		message,
-	);
-}
-
-export function isUsableCompactionResult(result: unknown): result is { summary: string } {
-	return (
-		typeof result === "object" &&
-		result !== null &&
-		"summary" in result &&
-		typeof (result as { summary?: unknown }).summary === "string" &&
-		// Pi appends file lists even when the model returned no text.
-		(result as { summary: string }).summary.replace(/<(read-files|modified-files)>[\s\S]*?<\/\1>/g, "").trim().length > 0
-	);
 }

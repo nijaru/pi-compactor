@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import register from "./index";
 
-async function fixture(extra?: ExtensionFactory, { extraFirst = false, configuredModel = true, selector = "faux/faux-1" } = {}) {
+async function fixture(extra?: ExtensionFactory, { extraFirst = false } = {}) {
 	const directory = await mkdtemp(join(tmpdir(), "pi-compactor-lifecycle-sdk-"));
 	const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false, keepRecentTokens: 1 } });
 	const resourceLoader = new DefaultResourceLoader({
@@ -23,7 +23,6 @@ async function fixture(extra?: ExtensionFactory, { extraFirst = false, configure
 	});
 	await resourceLoader.reload();
 	expect(resourceLoader.getExtensions().errors).toEqual([]);
-	if (configuredModel) resourceLoader.getExtensions().runtime.flagValues.set("compaction-model", selector);
 	const modelRuntime = await ModelRuntime.create({
 		credentials: new InMemoryCredentialStore(), modelsStore: new InMemoryModelsStore(),
 		modelsPath: null, refreshOnCreate: false,
@@ -63,11 +62,11 @@ test("SDK usage hints preserve the cached prefix across a tool change", async ()
 	} finally { await f.cleanup(); }
 });
 
-test.each([true, false])("SDK resumes once with configured model: %s", async configuredModel => {
+test("SDK resumes once after compaction", async () => {
 	const preparations: Array<string | undefined> = [];
 	const f = await fixture(pi => {
 		pi.on("session_before_compact", event => { preparations.push(event.customInstructions); });
-	}, { configuredModel });
+	});
 	try {
 		f.faux.setResponses([
 			fauxAssistantMessage(fauxToolCall("compact", {}), { stopReason: "toolUse" }),
@@ -115,11 +114,11 @@ test("SDK steering consumed before settlement cancels deferred compaction", asyn
 	} finally { await f.cleanup(); }
 });
 
-test.each([true, false])("SDK threshold compaction preserves notes (configured: %s)", async configuredModel => {
+test("SDK threshold compaction preserves notes", async () => {
 	const reasons: string[] = [];
 	const f = await fixture(pi => {
 		pi.on("session_before_compact", event => { reasons.push(event.reason); });
-	}, { configuredModel });
+	});
 	try {
 		f.session.settingsManager.setCompactionEnabled(true);
 		const instructions = "Keep the parser checkpoint.";
@@ -139,39 +138,8 @@ test.each([true, false])("SDK threshold compaction preserves notes (configured: 
 		await f.session.prompt("x".repeat(f.faux.getModel().contextWindow * 4));
 		expect(reasons).toEqual(["threshold"]);
 		expect(requests).toHaveLength(2);
-		if (configuredModel) {
-			expect(JSON.stringify(requests[0])).toContain(`${instructions}\\n\\nPreserve the active user request`);
-		} else {
-			expect(JSON.stringify(requests[1].at(-1))).toContain(instructions);
-		}
+		expect(JSON.stringify(requests[1].at(-1))).toContain(instructions);
 		expect(f.session.getLastAssistantText()).toBe("Final answer.");
-		expect(f.errors).toEqual([]);
-	} finally { await f.cleanup(); }
-});
-
-test("SDK compaction routes a configured virtual summary model", async () => {
-	const routes: string[] = [];
-	const f = await fixture(pi => {
-		pi.registerVirtualModel({
-			provider: "router", id: "summary", name: "Summary router",
-			route(request, ctx) {
-				routes.push(request.reason);
-				return { model: ctx.modelRegistry.find("faux", "faux-1")!, thinkingLevel: "off" };
-			},
-		});
-	}, { selector: "router/summary" });
-	try {
-		f.faux.setResponses([
-			fauxAssistantMessage("Finished the task."),
-			fauxAssistantMessage("Routed summary."),
-		]);
-		await f.session.prompt("Finish the task.");
-		await f.session.compact();
-		expect(routes).toEqual(["direct"]);
-		expect(f.session.sessionManager.getBranch().filter(entry => entry.type === "compaction")).toEqual([
-			expect.objectContaining({ fromHook: true, summary: expect.stringContaining("Routed summary.") }),
-		]);
-		expect(f.faux.state.callCount).toBe(2);
 		expect(f.errors).toEqual([]);
 	} finally { await f.cleanup(); }
 });
@@ -193,7 +161,7 @@ test.each(["run", "compaction"])("SDK cancellation of %s does not dispatch a con
 		await f.session.waitForIdle();
 		expect(f.session.sessionManager.getBranch().some(entry => entry.type === "compaction")).toBe(false);
 		expect(f.session.messages.some(message => message.role === "custom" && message.customType === "pi-compactor-resume")).toBe(false);
-		expect(f.faux.state.callCount).toBe(stage === "run" ? 1 : 2);
+		expect(f.faux.state.callCount).toBe(1);
 		expect(f.session.isCompacting).toBe(false);
 		expect(f.errors).toEqual([]);
 	} finally { await f.cleanup(); }

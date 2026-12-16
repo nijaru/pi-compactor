@@ -91,7 +91,7 @@ describe("context hints", () => {
 
 test("a failed resume delivery does not block the next compact request", async () => {
 	const f = fixture({ sendMessage: () => { throw new Error("extension inactive"); } });
-	await f.tool.execute("1", { continueAfterCompaction: true });
+	await f.tool.execute("1", { intent: "resume" });
 	const ctx = {
 		isIdle: () => true,
 		hasPendingMessages: () => false,
@@ -100,7 +100,7 @@ test("a failed resume delivery does not block the next compact request", async (
 		compact: ({ onComplete }: { onComplete: () => void }) => onComplete(),
 	} as unknown as ExtensionContext;
 	await f.handlers.get("agent_settled")!({ aborted: false }, ctx);
-	await expect(f.tool.execute("2", { continueAfterCompaction: false })).resolves.toMatchObject({
+	await expect(f.tool.execute("2", { intent: "after_reply" })).resolves.toMatchObject({
 		content: [expect.objectContaining({ text: expect.stringContaining("no follow-up turn") })],
 	});
 });

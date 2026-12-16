@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { registerSessionResourceCleanup } from "@earendil-works/pi-ai";
+import { StringEnum, registerSessionResourceCleanup } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { compact } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -117,8 +117,8 @@ export default function (pi: ExtensionAPI) {
 	};
 	type PendingCompaction = {
 		instructions?: string;
-		continueAfterCompaction: boolean;
-		phase: "awaiting-settlement" | "compacting";
+		intent: "resume" | "after_reply";
+		phase: "awaiting-reply" | "awaiting-settlement" | "compacting";
 		owned?: boolean;
 	};
 	type PendingResume = { id: string };
@@ -179,7 +179,7 @@ export default function (pi: ExtensionAPI) {
 			message = RESUME_AFTER_FAILURE_MESSAGE;
 		}
 		pendingCompaction = undefined;
-		if (request.continueAfterCompaction) dispatchResume(message);
+		if (request.intent === "resume" && !ctx.hasPendingMessages()) dispatchResume(message);
 	}
 
 	pi.on("before_agent_start", (event) => {
@@ -241,7 +241,7 @@ export default function (pi: ExtensionAPI) {
 		// A later manual event is a competing /compact request; cancel it rather
 		// than letting two compactions mutate the session concurrently.
 		if (event.reason === "manual" && pendingCompaction) {
-			if (pendingCompaction.phase === "awaiting-settlement") {
+			if (pendingCompaction.phase !== "compacting") {
 				// A user /compact request won before the deferred tool request
 				// started. Release the tool request so settlement cannot start a
 				// second compaction while this one is summarizing.
@@ -323,24 +323,39 @@ export default function (pi: ExtensionAPI) {
 			pendingCompaction = undefined;
 		}
 	});
+	// Settlement carries only an abort flag. Require a real reply *after* the
+	// tool call, and discard stale requests when queued input reaches the run.
+	pi.on("message_end", ({ message }) => {
+		const request = pendingCompaction;
+		if (!request || request.phase === "compacting") return;
+		if (message.role === "user" || message.role === "custom") {
+			pendingCompaction = undefined;
+			return;
+		}
+		if (message.role !== "assistant") return;
+		if (request.intent === "after_reply" && message.stopReason === "stop" &&
+			!message.content.some(part => part.type === "toolCall") &&
+			message.content.some(part => part.type === "text" && part.text.trim())) {
+			request.phase = "awaiting-settlement";
+		} else {
+			pendingCompaction = undefined;
+		}
+	});
 	pi.on("agent_settled", async (event, ctx) => {
 		// A resume message clears this flag in before_agent_start. Anything still
 		// pending here belongs to a delivery that never started, so clear it rather
 		// than rejecting every later compact request.
 		pendingResume = undefined;
-		// A canceled run must not start deferred work. An already-started
-		// ctx.compact owns its completion/error callback.
-		if (event.aborted && pendingCompaction?.phase !== "compacting") {
-			resetLifecycle();
+		if (!pendingCompaction || pendingCompaction.phase === "compacting") return;
+		if (event.aborted || pendingCompaction.phase === "awaiting-reply" || !ctx.isIdle() || ctx.hasPendingMessages()) {
+			pendingCompaction = undefined;
 			return;
 		}
 		// Pi marks the run idle before awaiting agent_settled handlers, so compact's
 		// abort/waitForIdle cannot deadlock here (unlike agent_before_settle).
 		// Keep prompt() awaiting compaction; synchronous sendMessage below enters
 		// Pi's deferred-settled queue, whose continuation is also awaited by Pi.
-		if (pendingCompaction?.phase === "awaiting-settlement" && ctx.isIdle()) {
-			await runCompaction(pendingCompaction, ctx);
-		}
+		await runCompaction(pendingCompaction, ctx);
 	});
 	pi.on("session_start", (_event, ctx) => {
 		resetThrottle();
@@ -370,28 +385,28 @@ export default function (pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "compact",
 		label: "Compact",
-		description: "Compact context and choose whether to continue the active user task afterward.",
-		promptSnippet: "Compact context yourself at task boundaries",
+		description: "Compact now and resume work, or compact after your final reply.",
+		promptSnippet: "Compact stale context at task or phase boundaries",
 		promptGuidelines: [
-			"Use [ctx] hints to reassess context. Compact at natural boundaries when much of the history is no longer useful.",
-			"Set continueAfterCompaction=true to continue unfinished authorized work, including pending checks or authorized delivery, or give a still-needed final response. A recap or handoff alone does not complete unfinished work. Set false only when no follow-up turn should occur.",
-			"No user permission needed; this is your context management tool.",
-			"Include instructions for what to preserve: current task, changed files, decisions, blockers, and next command.",
-			"After compacting, re-read active files before continuing.",
+			"Compact proactively when switching tasks or phases if most history is stale. No [ctx] hint or permission needed.",
+			"Call alone: resume for unfinished work (including checks and delivery); after_reply when ready to answer next.",
 		],
 		parameters: Type.Object({
 			instructions: Type.Optional(
 				Type.String({
 					description:
-						"What to preserve in the summary (e.g., 'current task, changed files, decisions, blockers, next command')",
+						"Preserve task, files, decisions, blockers and next step.",
 				}),
 			),
-			continueAfterCompaction: Type.Boolean({
-				description: "True resumes the active task from its next unfinished step, not just a recap; also use true for a still-needed final response. False starts no follow-up turn.",
+			intent: StringEnum(["resume", "after_reply"] as const, {
+				description: "resume: compact now, then continue. after_reply: answer next, then compact and stop.",
 			}),
 		}),
 		executionMode: "sequential",
 		async execute(_toolCallId, params) {
+			if (params.intent !== "resume" && params.intent !== "after_reply") {
+				throw new Error("Choose an explicit compact intent: resume or after_reply.");
+			}
 			if (pendingCompaction || pendingResume) {
 				// Reject before accepting another request so the failed call cannot
 				// queue a second compaction.
@@ -399,22 +414,22 @@ export default function (pi: ExtensionAPI) {
 			}
 
 			pendingCompaction = {
-				instructions: params.continueAfterCompaction
+				instructions: params.intent === "resume"
 					? [params.instructions, CONTINUATION_CONTEXT].filter(Boolean).join("\n\n")
 					: params.instructions,
-				continueAfterCompaction: params.continueAfterCompaction,
-				phase: "awaiting-settlement",
+				intent: params.intent,
+				phase: params.intent === "resume" ? "awaiting-settlement" : "awaiting-reply",
 			};
 
 			return {
 				content: [{
 					type: "text",
-					text: params.continueAfterCompaction
+					text: params.intent === "resume"
 						? "Compaction scheduled; unfinished work will resume after it finishes."
-						: "Compaction scheduled; no follow-up turn will be started.",
+						: "Send your final answer now. Compaction follows your reply; no follow-up turn will start.",
 				}],
 				details: {},
-				terminate: true,
+				terminate: params.intent === "resume",
 			};
 		},
 	});

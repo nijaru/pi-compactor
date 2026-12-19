@@ -1,6 +1,6 @@
 # pi-compactor
 
-Pi extension that lets the LLM manage its own context compaction. The model decides when to compact based on task state, not fixed thresholds. Context hints keep it aware of usage without automatically triggering compaction; Pi's built-in threshold remains the final safety net.
+The `compact` tool lets Pi’s agent summarize the conversation and resume work at a task boundary, before the context window fills. Usage hints tell the agent how much space is left. Pi’s automatic compaction still runs at its usual threshold.
 
 ## Installation
 

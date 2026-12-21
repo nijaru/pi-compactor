@@ -144,6 +144,32 @@ test("SDK threshold compaction preserves notes", async () => {
 	} finally { await f.cleanup(); }
 });
 
+test.each(["manual", "threshold", "abort", "foreign"])("provider summary failure: %s", async mode => {
+	const f = await fixture(pi => {
+		pi.on("session_before_compact", (event, ctx) => {
+			pi.events.emit("pi-provider-compaction:summary-failed", {
+				sessionId: mode === "foreign" ? "other" : ctx.sessionManager.getSessionId(),
+				reason: event.reason, signal: event.signal, willRetry: event.willRetry,
+			});
+			if (mode === "abort") ctx.abort();
+			return { cancel: true };
+		});
+	}, { extraFirst: true });
+	try {
+		const threshold = mode === "threshold";
+		if (threshold) f.session.settingsManager.setCompactionEnabled(true);
+		f.faux.setResponses([
+			fauxAssistantMessage(fauxToolCall("compact", {}), { stopReason: "toolUse" }),
+			fauxAssistantMessage("Recovered."),
+		]);
+		await f.session.prompt(threshold ? "x".repeat(f.faux.getModel().contextWindow * 4) : "Finish the task.");
+		const recover = threshold || mode === "manual";
+		expect(f.faux.state.callCount).toBe(recover ? 2 : 1);
+		if (recover) expect(f.session.getLastAssistantText()).toBe("Recovered.");
+		expect(f.errors).toEqual([]);
+	} finally { await f.cleanup(); }
+});
+
 test.each(["run", "compaction"])("SDK cancellation of %s does not dispatch a continuation", async stage => {
 	const f = await fixture(pi => {
 		if (stage === "run") {

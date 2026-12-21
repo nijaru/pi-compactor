@@ -24,8 +24,8 @@ export default function (pi: ExtensionAPI) {
 		throttle.tokens = 0;
 		throttle.contextWindow = undefined;
 	};
-	type Deferred = { phase: "awaiting-settlement" | "summarized"; notes?: string };
-	type Running = { phase: "starting" | "compacting"; aborted?: boolean };
+	type Deferred = { failedSummary?: AbortSignal; phase: "awaiting-settlement" | "summarized"; notes?: string };
+	type Running = { failedSummary?: AbortSignal; phase: "starting" | "compacting"; aborted?: boolean };
 	type Lifecycle = Deferred | Running | { phase: "resuming"; id: string };
 	let pending: Lifecycle | undefined;
 
@@ -82,6 +82,10 @@ export default function (pi: ExtensionAPI) {
 		});
 		if (pending !== request) return;
 		pending = undefined;
+		if (request.failedSummary) {
+			if (!request.failedSummary.aborted && !ctx.hasPendingMessages()) dispatchResume(RESUME_AFTER_FAILURE_MESSAGE);
+			return;
+		}
 		if (request.aborted) return;
 		let message = RESUME_MESSAGE;
 		if (error && !/^already compacted$/i.test(error.message.trim())) {
@@ -172,7 +176,7 @@ export default function (pi: ExtensionAPI) {
 			// Pi reports cancellation before the callback, even for generic provider errors.
 			pending.aborted = event.aborted;
 		}
-		if (event.reason === "threshold" && event.aborted && isDeferred(pending)) {
+		if (event.reason === "threshold" && event.aborted && isDeferred(pending) && !pending.failedSummary) {
 			pending = undefined;
 		}
 	});
@@ -193,6 +197,12 @@ export default function (pi: ExtensionAPI) {
 			pending = undefined;
 			return;
 		}
+		if (pending.failedSummary) {
+			const { failedSummary } = pending;
+			pending = undefined;
+			if (!failedSummary.aborted) dispatchResume(RESUME_AFTER_FAILURE_MESSAGE);
+			return;
+		}
 		if (pending.phase === "summarized") {
 			// Threshold compaction doesn't receive the tool's preservation notes.
 			const { notes } = pending;
@@ -210,12 +220,22 @@ export default function (pi: ExtensionAPI) {
 		resetLifecycle();
 		unregisterCleanup?.();
 		const sessionId = ctx.sessionManager.getSessionId();
-		unregisterCleanup = registerSessionResourceCleanup((id) => {
+		// Pi collapses extension vetoes and user cancellation into "aborted".
+		// The provider may veto before our before-compact hook even runs.
+		const unsubscribe = pi.events.on("pi-provider-compaction:summary-failed", data => {
+			if (!pending || pending.phase === "resuming" || !data || typeof data !== "object") return;
+			const failure = data as { sessionId?: string; reason?: string; willRetry?: boolean; signal?: AbortSignal };
+			if (failure.sessionId !== sessionId || !(failure.signal instanceof AbortSignal)) return;
+			if (failure.willRetry || failure.reason !== (isDeferred(pending) ? "threshold" : "manual")) return;
+			pending.failedSummary = failure.signal;
+		});
+		const removeCleanup = registerSessionResourceCleanup((id) => {
 			if (id !== undefined && id !== sessionId) return;
 			resetLifecycle();
 			unregisterCleanup?.();
 			unregisterCleanup = undefined;
 		});
+		unregisterCleanup = () => { unsubscribe(); removeCleanup(); };
 	});
 	pi.on("session_tree", () => {
 		resetThrottle();

@@ -145,8 +145,14 @@ test("SDK threshold compaction preserves notes", async () => {
 });
 
 test.each(["manual", "threshold", "abort", "foreign"])("provider summary failure: %s", async mode => {
+	let attempts = 0, recoveryStarted = false;
 	const f = await fixture(pi => {
+		pi.on("before_agent_start", event => { if (event.messageType === "custom") recoveryStarted = true; });
 		pi.on("session_before_compact", (event, ctx) => {
+			// The faux model stays over threshold even after answering. Ignore
+			// that new turn, but allow Pi to retry during preflight if not blocked.
+			if (recoveryStarted) return { cancel: true };
+			if (++attempts > 1) return;
 			pi.events.emit("pi-provider-compaction:summary-failed", {
 				sessionId: mode === "foreign" ? "other" : ctx.sessionManager.getSessionId(),
 				reason: event.reason, signal: event.signal, willRetry: event.willRetry,
@@ -163,6 +169,7 @@ test.each(["manual", "threshold", "abort", "foreign"])("provider summary failure
 			fauxAssistantMessage("Recovered."),
 		]);
 		await f.session.prompt(threshold ? "x".repeat(f.faux.getModel().contextWindow * 4) : "Finish the task.");
+		expect(attempts).toBe(threshold ? 2 : 1); // Pi rechecks before starting the recovery turn.
 		const recover = threshold || mode === "manual";
 		expect(f.faux.state.callCount).toBe(recover ? 2 : 1);
 		if (recover) expect(f.session.getLastAssistantText()).toBe("Recovered.");

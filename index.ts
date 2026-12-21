@@ -26,7 +26,7 @@ export default function (pi: ExtensionAPI) {
 	};
 	type Deferred = { failedSummary?: AbortSignal; phase: "awaiting-settlement" | "summarized"; notes?: string };
 	type Running = { failedSummary?: AbortSignal; phase: "starting" | "compacting"; aborted?: boolean };
-	type Lifecycle = Deferred | Running | { phase: "resuming"; id: string };
+	type Lifecycle = Deferred | Running | { phase: "resuming"; id: string; recovering: boolean };
 	let pending: Lifecycle | undefined;
 
 	function isDeferred(state: Lifecycle | undefined): state is Deferred {
@@ -46,7 +46,7 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	function dispatchResume(message: string): void {
-		pending = { phase: "resuming", id: randomUUID() };
+		pending = { phase: "resuming", id: randomUUID(), recovering: message === RESUME_AFTER_FAILURE_MESSAGE };
 		// Called within agent_settled: Pi queues this synchronously and awaits the
 		// new run after all settled handlers finish. No delivery timeout is needed:
 		// even slow settled/startup hooks remain owned by the original prompt().
@@ -135,6 +135,12 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("session_before_compact", (event) => {
+		// Pi checks the same over-threshold turn again before before_agent_start.
+		// Suppress that preflight only, never overflow or a later turn.
+		if (pending?.phase === "resuming" && pending.recovering && event.reason === "threshold" && !event.willRetry) {
+			pending.recovering = false;
+			return { cancel: true };
+		}
 		// Claim only the first manual compaction event after ctx.compact starts.
 		// A later manual event is a competing /compact request; cancel it rather
 		// than letting two compactions mutate the session concurrently.

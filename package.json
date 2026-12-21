@@ -1,6 +1,6 @@
 {
   "name": "@nijaru/pi-compactor",
-  "version": "0.0.16",
+  "version": "0.0.17",
   "description": "Pi extension that gives the LLM a compact tool for context management",
   "type": "module",
   "license": "MIT",
